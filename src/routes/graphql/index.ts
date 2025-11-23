@@ -30,6 +30,7 @@ import { UUIDType } from './types/uuid.js';
 import type { Static } from '@fastify/type-provider-typebox';
 import { createUserSchema, changeUserByIdSchema } from '../users/schemas.js';
 import { createProfileSchema, changeProfileByIdSchema } from '../profiles/schemas.js';
+import { createPostSchema, changePostByIdSchema } from '../posts/schemas.js';
 
 type GraphQLContext = {
   prisma: PrismaClient;
@@ -40,6 +41,8 @@ type CreateUserDto = Static<(typeof createUserSchema)['body']>;
 type ChangeUserDto = Static<(typeof changeUserByIdSchema)['body']>;
 type CreateProfileDto = Static<(typeof createProfileSchema)['body']>;
 type ChangeProfileDto = Static<(typeof changeProfileByIdSchema)['body']>;
+type CreatePostDto = Static<(typeof createPostSchema)['body']>;
+type ChangePostDto = Static<(typeof changePostByIdSchema)['body']>;
 
 type GraphQLUser = PrismaUser & {
   __userSubscribedTo?: PrismaUser[];
@@ -163,6 +166,23 @@ const ChangeProfileInput = new GraphQLInputObjectType({
   },
 });
 
+const CreatePostInput = new GraphQLInputObjectType({
+  name: 'CreatePostInput',
+  fields: {
+    title: { type: new GraphQLNonNull(GraphQLString) },
+    content: { type: new GraphQLNonNull(GraphQLString) },
+    authorId: { type: new GraphQLNonNull(UUIDType) },
+  },
+});
+
+const ChangePostInput = new GraphQLInputObjectType({
+  name: 'ChangePostInput',
+  fields: {
+    title: { type: GraphQLString },
+    content: { type: GraphQLString },
+  },
+});
+
 const mutationFields = (): GraphQLFieldConfigMap<unknown, GraphQLContext> => ({
   createUser: {
     type: new GraphQLNonNull(UserType),
@@ -207,6 +227,71 @@ const mutationFields = (): GraphQLFieldConfigMap<unknown, GraphQLContext> => ({
     args: { id: { type: new GraphQLNonNull(UUIDType) } },
     resolve: async (_, args: { id: string }, ctx: GraphQLContext) => {
       await ctx.prisma.profile.delete({ where: { id: args.id } });
+      return 'OK';
+    },
+  },
+  createPost: {
+    type: new GraphQLNonNull(PostType),
+    args: { dto: { type: new GraphQLNonNull(CreatePostInput) } },
+    resolve: (_, args: { dto: CreatePostDto }, ctx: GraphQLContext) =>
+      ctx.prisma.post.create({ data: args.dto }),
+  },
+  changePost: {
+    type: new GraphQLNonNull(PostType),
+    args: {
+      id: { type: new GraphQLNonNull(UUIDType) },
+      dto: { type: new GraphQLNonNull(ChangePostInput) },
+    },
+    resolve: (_, args: { id: string; dto: ChangePostDto }, ctx: GraphQLContext) =>
+      ctx.prisma.post.update({ where: { id: args.id }, data: args.dto }),
+  },
+  deletePost: {
+    type: new GraphQLNonNull(GraphQLString),
+    args: { id: { type: new GraphQLNonNull(UUIDType) } },
+    resolve: async (_, args: { id: string }, ctx: GraphQLContext) => {
+      await ctx.prisma.post.delete({ where: { id: args.id } });
+      return 'OK';
+    },
+  },
+  subscribeTo: {
+    type: new GraphQLNonNull(GraphQLString),
+    args: {
+      userId: { type: new GraphQLNonNull(UUIDType) },
+      authorId: { type: new GraphQLNonNull(UUIDType) },
+    },
+    resolve: async (
+      _,
+      args: { userId: string; authorId: string },
+      ctx: GraphQLContext,
+    ) => {
+      await ctx.prisma.subscribersOnAuthors.create({
+        data: {
+          subscriberId: args.userId,
+          authorId: args.authorId,
+        },
+      });
+      return 'OK';
+    },
+  },
+  unsubscribeFrom: {
+    type: new GraphQLNonNull(GraphQLString),
+    args: {
+      userId: { type: new GraphQLNonNull(UUIDType) },
+      authorId: { type: new GraphQLNonNull(UUIDType) },
+    },
+    resolve: async (
+      _,
+      args: { userId: string; authorId: string },
+      ctx: GraphQLContext,
+    ) => {
+      await ctx.prisma.subscribersOnAuthors.delete({
+        where: {
+          subscriberId_authorId: {
+            subscriberId: args.userId,
+            authorId: args.authorId,
+          },
+        },
+      });
       return 'OK';
     },
   },
