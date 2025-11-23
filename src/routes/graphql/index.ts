@@ -1,6 +1,21 @@
 import { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
 import { createGqlResponseSchema, gqlResponseSchema } from './schemas.js';
-import { execute, GraphQLSchema, parse, specifiedRules, validate } from 'graphql';
+import {
+  execute,
+  GraphQLSchema,
+  parse,
+  specifiedRules,
+  validate,
+  GraphQLInputObjectType,
+  GraphQLNonNull,
+  GraphQLString,
+  GraphQLFloat,
+  GraphQLObjectType,
+  GraphQLBoolean,
+  GraphQLInt,
+  GraphQLEnumType,
+  GraphQLList,
+} from 'graphql';
 import {
   MemberType as PrismaMemberType,
   Post as PrismaPost,
@@ -8,16 +23,203 @@ import {
   Profile as PrismaProfile,
   User as PrismaUser,
 } from '@prisma/client';
-import type { DocumentNode } from 'graphql';
+import type { DocumentNode, GraphQLFieldConfigMap } from 'graphql';
 import DataLoader from 'dataloader';
 import { MemberTypeId } from '../../routes/member-types/schemas.js';
+import { UUIDType } from './types/uuid.js';
+import type { Static } from '@fastify/type-provider-typebox';
+import { createUserSchema, changeUserByIdSchema } from '../users/schemas.js';
+import { createProfileSchema, changeProfileByIdSchema } from '../profiles/schemas.js';
 
 type GraphQLContext = {
   prisma: PrismaClient;
   loaders: ReturnType<typeof createLoaders>;
 };
 
-const schema = new GraphQLSchema({});
+type CreateUserDto = Static<(typeof createUserSchema)['body']>;
+type ChangeUserDto = Static<(typeof changeUserByIdSchema)['body']>;
+type CreateProfileDto = Static<(typeof createProfileSchema)['body']>;
+type ChangeProfileDto = Static<(typeof changeProfileByIdSchema)['body']>;
+
+type GraphQLUser = PrismaUser & {
+  __userSubscribedTo?: PrismaUser[];
+  __subscribedToUser?: PrismaUser[];
+};
+
+type GraphQLProfile = PrismaProfile;
+
+const MemberTypeIdEnum = new GraphQLEnumType({
+  name: 'MemberTypeId',
+  values: Object.values(MemberTypeId).reduce<{ [key: string]: { value: MemberTypeId } }>(
+    (acc, value) => {
+      acc[value] = { value };
+      return acc;
+    },
+    {},
+  ),
+});
+
+const MemberTypeType: GraphQLObjectType<PrismaMemberType, GraphQLContext> =
+  new GraphQLObjectType({
+    name: 'MemberType',
+    fields: {
+      id: { type: new GraphQLNonNull(MemberTypeIdEnum) },
+      discount: { type: new GraphQLNonNull(GraphQLFloat) },
+      postsLimitPerMonth: { type: new GraphQLNonNull(GraphQLInt) },
+    },
+  });
+
+const ProfileType: GraphQLObjectType<GraphQLProfile, GraphQLContext> =
+  new GraphQLObjectType({
+    name: 'Profile',
+    fields: () => ({
+      id: { type: new GraphQLNonNull(UUIDType) },
+      isMale: { type: new GraphQLNonNull(GraphQLBoolean) },
+      yearOfBirth: { type: new GraphQLNonNull(GraphQLInt) },
+      memberType: {
+        type: new GraphQLNonNull(MemberTypeType),
+        resolve: (profile, _, ctx) =>
+          ctx.loaders.memberTypeById.load(profile.memberTypeId as MemberTypeId),
+      },
+    }),
+  });
+
+const PostType: GraphQLObjectType<PrismaPost, GraphQLContext> = new GraphQLObjectType({
+  name: 'Post',
+  fields: {
+    id: { type: new GraphQLNonNull(UUIDType) },
+    title: { type: new GraphQLNonNull(GraphQLString) },
+    content: { type: new GraphQLNonNull(GraphQLString) },
+  },
+});
+
+const UserType: GraphQLObjectType<GraphQLUser, GraphQLContext> = new GraphQLObjectType({
+  name: 'User',
+  fields: () => ({
+    id: { type: new GraphQLNonNull(UUIDType) },
+    name: { type: new GraphQLNonNull(GraphQLString) },
+    balance: { type: new GraphQLNonNull(GraphQLFloat) },
+    profile: {
+      type: ProfileType,
+      resolve: (parent, _, ctx) => ctx.loaders.profileByUserId.load(parent.id),
+    },
+    posts: {
+      type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(PostType))),
+      resolve: (parent, _, ctx) => ctx.loaders.postsByAuthorId.load(parent.id),
+    },
+    userSubscribedTo: {
+      type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(UserType))),
+      resolve: (parent, _, ctx) => {
+        if (parent.__userSubscribedTo) {
+          return parent.__userSubscribedTo;
+        }
+        return ctx.loaders.userSubscribedTo.load(parent.id);
+      },
+    },
+    subscribedToUser: {
+      type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(UserType))),
+      resolve: (parent, _, ctx) => {
+        if (parent.__subscribedToUser) {
+          return parent.__subscribedToUser;
+        }
+        return ctx.loaders.subscribedToUser.load(parent.id);
+      },
+    },
+  }),
+});
+
+const CreateUserInput = new GraphQLInputObjectType({
+  name: 'CreateUserInput',
+  fields: {
+    name: { type: new GraphQLNonNull(GraphQLString) },
+    balance: { type: new GraphQLNonNull(GraphQLFloat) },
+  },
+});
+
+const ChangeUserInput = new GraphQLInputObjectType({
+  name: 'ChangeUserInput',
+  fields: {
+    name: { type: GraphQLString },
+    balance: { type: GraphQLFloat },
+  },
+});
+
+const CreateProfileInput = new GraphQLInputObjectType({
+  name: 'CreateProfileInput',
+  fields: {
+    isMale: { type: new GraphQLNonNull(GraphQLBoolean) },
+    yearOfBirth: { type: new GraphQLNonNull(GraphQLInt) },
+    userId: { type: new GraphQLNonNull(UUIDType) },
+    memberTypeId: { type: new GraphQLNonNull(MemberTypeIdEnum) },
+  },
+});
+
+const ChangeProfileInput = new GraphQLInputObjectType({
+  name: 'ChangeProfileInput',
+  fields: {
+    isMale: { type: GraphQLBoolean },
+    yearOfBirth: { type: GraphQLInt },
+    memberTypeId: { type: MemberTypeIdEnum },
+  },
+});
+
+const mutationFields = (): GraphQLFieldConfigMap<unknown, GraphQLContext> => ({
+  createUser: {
+    type: new GraphQLNonNull(UserType),
+    args: { dto: { type: new GraphQLNonNull(CreateUserInput) } },
+    resolve: (_, args: { dto: CreateUserDto }, ctx: GraphQLContext) =>
+      ctx.prisma.user.create({ data: args.dto }),
+  },
+  changeUser: {
+    type: new GraphQLNonNull(UserType),
+    args: {
+      id: { type: new GraphQLNonNull(UUIDType) },
+      dto: { type: new GraphQLNonNull(ChangeUserInput) },
+    },
+    resolve: (_, args: { id: string; dto: ChangeUserDto }, ctx: GraphQLContext) =>
+      ctx.prisma.user.update({ where: { id: args.id }, data: args.dto }),
+  },
+  deleteUser: {
+    type: new GraphQLNonNull(GraphQLString),
+    args: { id: { type: new GraphQLNonNull(UUIDType) } },
+    resolve: async (_, args: { id: string }, ctx: GraphQLContext) => {
+      await ctx.prisma.user.delete({ where: { id: args.id } });
+      return 'OK';
+    },
+  },
+  createProfile: {
+    type: new GraphQLNonNull(ProfileType),
+    args: { dto: { type: new GraphQLNonNull(CreateProfileInput) } },
+    resolve: (_, args: { dto: CreateProfileDto }, ctx: GraphQLContext) =>
+      ctx.prisma.profile.create({ data: args.dto }),
+  },
+  changeProfile: {
+    type: new GraphQLNonNull(ProfileType),
+    args: {
+      id: { type: new GraphQLNonNull(UUIDType) },
+      dto: { type: new GraphQLNonNull(ChangeProfileInput) },
+    },
+    resolve: (_, args: { id: string; dto: ChangeProfileDto }, ctx: GraphQLContext) =>
+      ctx.prisma.profile.update({ where: { id: args.id }, data: args.dto }),
+  },
+  deleteProfile: {
+    type: new GraphQLNonNull(GraphQLString),
+    args: { id: { type: new GraphQLNonNull(UUIDType) } },
+    resolve: async (_, args: { id: string }, ctx: GraphQLContext) => {
+      await ctx.prisma.profile.delete({ where: { id: args.id } });
+      return 'OK';
+    },
+  },
+});
+
+const Mutations = new GraphQLObjectType<unknown, GraphQLContext>({
+  name: 'Mutations',
+  fields: mutationFields,
+});
+
+const schema = new GraphQLSchema({
+  mutation: Mutations,
+});
 
 function unique<T>(values: readonly T[]): T[] {
   return [...new Set(values)];
@@ -116,7 +318,6 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
       };
 
       let document: DocumentNode;
-
       try {
         document = parse(req.body.query);
       } catch (error) {
