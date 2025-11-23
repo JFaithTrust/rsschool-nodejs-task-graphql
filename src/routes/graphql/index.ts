@@ -22,8 +22,9 @@ import {
   PrismaClient,
   Profile as PrismaProfile,
   User as PrismaUser,
+  SubscribersOnAuthors,
 } from '@prisma/client';
-import type { DocumentNode, GraphQLFieldConfigMap } from 'graphql';
+import type { DocumentNode, GraphQLFieldConfigMap, GraphQLResolveInfo } from 'graphql';
 import DataLoader from 'dataloader';
 import { MemberTypeId } from '../../routes/member-types/schemas.js';
 import { UUIDType } from './types/uuid.js';
@@ -31,6 +32,7 @@ import type { Static } from '@fastify/type-provider-typebox';
 import { createUserSchema, changeUserByIdSchema } from '../users/schemas.js';
 import { createProfileSchema, changeProfileByIdSchema } from '../profiles/schemas.js';
 import { createPostSchema, changePostByIdSchema } from '../posts/schemas.js';
+import { parseResolveInfo, ResolveTree } from 'graphql-parse-resolve-info';
 
 type GraphQLContext = {
   prisma: PrismaClient;
@@ -297,14 +299,72 @@ const mutationFields = (): GraphQLFieldConfigMap<unknown, GraphQLContext> => ({
   },
 });
 
+const queryFields = (): GraphQLFieldConfigMap<unknown, GraphQLContext> => ({
+  memberTypes: {
+    type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(MemberTypeType))),
+    resolve: (_, __, ctx: GraphQLContext) => ctx.prisma.memberType.findMany(),
+  },
+  memberType: {
+    type: MemberTypeType,
+    args: {
+      id: { type: new GraphQLNonNull(MemberTypeIdEnum) },
+    },
+    resolve: (_, args: { id: MemberTypeId }, ctx: GraphQLContext) =>
+      ctx.prisma.memberType.findUnique({ where: { id: args.id } }),
+  },
+  users: {
+    type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(UserType))),
+    resolve: (_, __, ctx: GraphQLContext, info) => resolveUsers(ctx, info),
+  },
+  user: {
+    type: UserType,
+    args: {
+      id: { type: new GraphQLNonNull(UUIDType) },
+    },
+    resolve: async (_, args: { id: string }, ctx: GraphQLContext) =>
+      ctx.prisma.user.findUnique({ where: { id: args.id } }),
+  },
+  posts: {
+    type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(PostType))),
+    resolve: (_, __, ctx: GraphQLContext) => ctx.prisma.post.findMany(),
+  },
+  post: {
+    type: PostType,
+    args: {
+      id: { type: new GraphQLNonNull(UUIDType) },
+    },
+    resolve: (_, args: { id: string }, ctx: GraphQLContext) =>
+      ctx.prisma.post.findUnique({ where: { id: args.id } }),
+  },
+  profiles: {
+    type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(ProfileType))),
+    resolve: (_, __, ctx: GraphQLContext) => ctx.prisma.profile.findMany(),
+  },
+  profile: {
+    type: ProfileType,
+    args: {
+      id: { type: new GraphQLNonNull(UUIDType) },
+    },
+    resolve: (_, args: { id: string }, ctx: GraphQLContext) =>
+      ctx.prisma.profile.findUnique({ where: { id: args.id } }),
+  },
+});
+
 const Mutations = new GraphQLObjectType<unknown, GraphQLContext>({
   name: 'Mutations',
   fields: mutationFields,
 });
 
+const RootQueryType = new GraphQLObjectType<unknown, GraphQLContext>({
+  name: 'RootQueryType',
+  fields: queryFields,
+});
+
 const schema = new GraphQLSchema({
   mutation: Mutations,
+  query: RootQueryType
 });
+
 
 function unique<T>(values: readonly T[]): T[] {
   return [...new Set(values)];
@@ -384,6 +444,72 @@ function createLoaders(prisma: PrismaClient) {
       return ids.map((id) => byId.get(id) ?? null);
     }),
   } as const;
+}
+
+function getSelection(info: GraphQLResolveInfo) {
+  const resolved = parseResolveInfo(info) as ResolveTree | null;
+  if (!resolved) {
+    return null;
+  }
+  const byType = resolved.fieldsByTypeName?.User;
+  if (!byType) {
+    return null;
+  }
+  return byType;
+}
+
+async function resolveUsers(ctx: GraphQLContext, info: GraphQLResolveInfo) {
+  const selection = getSelection(info);
+  const needsSubs = Boolean(selection?.userSubscribedTo);
+  const needsSubsBy = Boolean(selection?.subscribedToUser);
+
+  const include: { userSubscribedTo?: true; subscribedToUser?: true } = {};
+  if (needsSubs) {
+    include.userSubscribedTo = true;
+  }
+  if (needsSubsBy) {
+    include.subscribedToUser = true;
+  }
+
+  const users = (await ctx.prisma.user.findMany({ include })) as Array<
+    PrismaUser & {
+      userSubscribedTo?: SubscribersOnAuthors[];
+      subscribedToUser?: SubscribersOnAuthors[];
+    }
+  >;
+
+  const usersById = new Map<string, PrismaUser>();
+  for (const user of users) {
+    usersById.set(user.id, user);
+    ctx.loaders.userById.prime(user.id, user);
+  }
+
+  return users.map((user) => {
+    const {
+      userSubscribedTo: subsTo = [],
+      subscribedToUser: subsBy = [],
+      ...rest
+    } = user;
+    const graphUser: GraphQLUser = { ...rest };
+
+    if (needsSubs) {
+      const authors = subsTo
+        .map((relation) => usersById.get(relation.authorId))
+        .filter(Boolean) as PrismaUser[];
+      graphUser.__userSubscribedTo = authors;
+      ctx.loaders.userSubscribedTo.prime(user.id, authors);
+    }
+
+    if (needsSubsBy) {
+      const subscribers = subsBy
+        .map((relation) => usersById.get(relation.subscriberId))
+        .filter(Boolean) as PrismaUser[];
+      graphUser.__subscribedToUser = subscribers;
+      ctx.loaders.subscribedToUser.prime(user.id, subscribers);
+    }
+
+    return graphUser;
+  });
 }
 
 const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
