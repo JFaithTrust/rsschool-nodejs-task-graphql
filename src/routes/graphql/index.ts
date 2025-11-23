@@ -33,6 +33,7 @@ import { createUserSchema, changeUserByIdSchema } from '../users/schemas.js';
 import { createProfileSchema, changeProfileByIdSchema } from '../profiles/schemas.js';
 import { createPostSchema, changePostByIdSchema } from '../posts/schemas.js';
 import { parseResolveInfo, ResolveTree } from 'graphql-parse-resolve-info';
+import depthLimit from 'graphql-depth-limit';
 
 type GraphQLContext = {
   prisma: PrismaClient;
@@ -512,6 +513,8 @@ async function resolveUsers(ctx: GraphQLContext, info: GraphQLResolveInfo) {
   });
 }
 
+const depthRule = depthLimit(5) as import('graphql').ValidationRule;
+
 const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
   fastify.route({
     url: '/',
@@ -537,7 +540,7 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
         };
       }
 
-      const validationErrors = validate(schema, document, [...specifiedRules]);
+      const validationErrors = validate(schema, document, [...specifiedRules, depthRule]);
       if (validationErrors.length > 0) {
         return { errors: validationErrors };
       }
